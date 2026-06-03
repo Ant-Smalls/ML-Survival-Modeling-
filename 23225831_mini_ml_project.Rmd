@@ -1,0 +1,747 @@
+---
+title: "LIHC Mini ML Project"
+author: "Anthony Smaldore"
+date: "2026-05-25"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Script setup
+
+This section sets up the necessary libraries used for the data analysis. Packages for visualization and analysis are used including the majority of packages from BioConductor.
+
+```{r cars}
+# installation commands for any missing packages
+#install.packages("BiocManager")
+#install.packages(c("survival", "survminer", "dplyr", "tibble", "readr"))
+#BiocManager::install("progeny")
+#BiocManager::install(c("GenomicFeatures", "AnnotationDbi"))
+#BiocManager::install("maftools")
+
+# load libraries used for analysis
+library(survminer)
+library(survival)
+library(progeny)
+library(pheatmap)
+library(dplyr)
+library(tibble)
+library(readr)
+library(stringr)
+library("glmpath")
+library("glmnet")
+library("penalized")
+library("glmnetUtils")
+library(parallel)
+library(doParallel)
+library(maftools)
+library(tidyr)
+```
+
+## Data loading and Preprocessing (Initial; Transcriptomic (RNA_seq) data)
+
+The dataset used for the analysis is for Liver Hepatocellular Carcinoma and can be downloaded from the following url on CBioportal: <https://www.cbioportal.org/study/summary?id=lihc_tcga_pan_can_atlas_2018>
+
+Files used for analysis include: clinical information for patients (data_clinical_patient.txt), mRNA expression counts per patient (data_mrna_seq_v2_rsem_zscores_ref_all_samples.txt)
+
+mRNA seq preprocessing: impute 'NA' values with 0, remove non-existent and duplicated gene entries via HUGO symbol
+
+clinical preprocessing: include samples where overall survival (months) are positive non-zero times
+
+Samples are filtered to include only Stage I & Stage II pathological samples 
+
+Align clinical and mRNA seq data
+
+```{r pressure, echo=FALSE}
+# unzip the dataset and retrieve the data 
+# uncomment and replace the 
+#untar('/path_to_data_file/lihc_tcga_pan_can_atlas_2018.tar.tar', exdir = '/path_to_exit_dir')
+
+# clin_raw <- read.delim('/path_to_data_clinical_patient.txt', sep = '\t', skip = 4)
+clin_raw <- read.delim('/Users/ant-smalls/Desktop/UCD-Summer/AI_in_Precision_Medicine/Assignments_code/ml_mini_project/lihc_tcga_pan_can_atlas_2018/data_clinical_patient.txt', sep = '\t', skip = 4)
+rownames(clin_raw) <- clin_raw$PATIENT_ID
+
+# RNA_raw <- read.delim('/path_to_data_mrna_seq_v2_rsem_zscores_ref_all_samples.txt', check.names = FALSE)
+RNA_raw <- read.delim('/Users/ant-smalls/Desktop/UCD-Summer/AI_in_Precision_Medicine/Assignments_code/ml_mini_project/lihc_tcga_pan_can_atlas_2018/data_mrna_seq_v2_rsem_zscores_ref_all_samples.txt', check.names = FALSE)
+
+# preprocess the raw clinical and mRNA data 
+# RNA
+RNA_raw[is.na(RNA_raw)] <- 0
+RNA_raw <- RNA_raw[RNA_raw$Hugo_Symbol != "", ]
+RNA_raw <- RNA_raw[!duplicated(RNA_raw$Hugo_Symbol), ]
+rownames(RNA_raw) <- RNA_raw$Hugo_Symbol
+# transpose = samples as rows and genes as columns
+RNA <- as.data.frame(t(RNA_raw[, -(1:2)]))
+
+# align mRNA-Seq data to clinical data 
+clin <- clin_raw[str_sub(row.names(RNA), end = -4),]
+
+# filter the clinical and mRNA data to survival time (months) that are positive non-zero
+valid_samples <- !is.na(clin$OS_MONTHS) & clin$OS_MONTHS > 0
+# filter the samples to early stage LIHC for consistent biological analysis -> Stage I & Stage II LIHC 
+early_stage_samples <- clin$AJCC_PATHOLOGIC_TUMOR_STAGE %in% c("STAGE I", "STAGE II")
+samples_to_keep <- valid_samples & early_stage_samples
+
+clin_filt <- clin[samples_to_keep,]
+RNA_filt <- RNA[samples_to_keep,]
+
+table(clin_filt$AJCC_PATHOLOGIC_TUMOR_STAGE)
+
+```
+
+## Prepare Survival Objects and Progeny Pathways for analysis
+
+Create survival objects based on the clinical patient data
+
+Create a pathway object containing scores for the 14 pathways defined by Progeny
+
+```{r}
+# create a survival object consisting of times & censoring
+surv_obj <- Surv(time = clin$OS_MONTHS, 
+                 event = clin$OS_STATUS=="1:DECEASED")
+# (filtered to non-zero times)
+surv_filt <- Surv(time = clin_filt$OS_MONTHS, 
+                 event = clin_filt$OS_STATUS=="1:DECEASED")
+
+# retrieve pathway scores
+zscores <- as.matrix(t(RNA_filt))
+pathways <- progeny(zscores, scale = TRUE, organism = "Human") 
+path_df <- as.data.frame(pathways)
+
+# filtered pathway scores based on clinically viable samples  
+path_filt <- path_df
+
+```
+
+# Transcriptomics Analysis
+
+## Supervised feature selection with Regularized Cox Proportional Hazard Regression Model
+
+Cox proportional hazard regression including regularization penalties (L1 & L2) to select genes that are highly coordinated from transcriptomic data
+
+(1) Search for optimal alpha using glmnet to find the balance between L1 & L2 penalties determining features selected
+
+(2) Search for optimal lambda with the selected alpha to determine penalty severity applied
+
+-   both searches apply evaluation (maximized alpha & lambda) based on the Concordance Index score - how well model's risk predictions match observed survival times where 1.0 = perfect match, 0.5 random fit, 0.0 exact opposite fit
+
+(3) Pathway feature selection & search for optimal lambda
+
+-   based on a similar approach using alpha = 1 to keep largest number of pathways (as only 14 exist in Progeny set)
+
+```{r}
+
+# set seed for reproducibility
+set.seed(17)
+
+# parallel selection optimal alpha to control L1 & L2 regularization penalties 
+# cl is number of cores to be used to run the parallel search and lena is the length of alphas to search for 
+cl <- makeCluster(detectCores() - 1)
+lena = 11
+
+# fit the glmnet model to search for optimal alpha 
+cvafit <- cva.glmnet(as.matrix(RNA_filt),surv_filt,alpha=seq(0, 1, len = lena),nfolds=10,family="cox",type.measure = "C",outerParallel = cl)
+stopCluster(cl)
+
+# plotting results of alpha scan
+cvafit$cvms <- NULL
+cvafit$cvss <- NULL
+for (i in 1:lena) {
+  cvafit$cvms <- c(cvafit$cvms, max(cvafit$modlist[[i]]$cvm))
+  cvafit$cvss <- c(cvafit$cvss, max(cvafit$modlist[[i]]$cvs))
+}
+plot(seq(0, 1, len = lena),cvafit$cvms,type = 'b',xlab='alpha',ylab='C-index',ylim=c(0.4,0.8))
+arrows(x0=seq(0, 1, len = lena), y0=cvafit$cvms-cvafit$cvss, x1=seq(0, 1, len = lena), y1=cvafit$cvms+cvafit$cvss, code=3, angle=90, length=0.1)
+
+# set seed for reproducibility
+set.seed(17)
+
+# choosing optimal alpha
+# results from the optimal alpha selection show the best condordance score of 0.64 with a smaller number of features using alpha = 0.9
+# lines below to use glmnet selected optimal alpha 
+opt_i <- which.max(cvafit$cvms)
+opt_a <- cvafit$alpha[opt_i] 
+#opt_a <- 0.9
+
+# parallel selection of optimal lambda using the selected alpha 
+n_cores <- detectCores() - 1
+cl <- makeCluster(n_cores)
+registerDoParallel(cl)
+cvfit_rna <- cv.glmnet(as.matrix(RNA_filt),surv_filt,family="cox",type.measure = "C",alpha = opt_a, parallel = TRUE)
+stopCluster(cl)
+
+# plotting results of lambda scan and selecting optimal lambda
+plot(cvfit_rna)
+opt_i <- which.max(cvfit_rna$cvm)
+opt_l_rna <- cvfit_rna$lambda[opt_i]
+
+# extract features selected (meaning_coefs = gene names of coefficients, meaning vals = log hazard ratios) and display
+cfs_rna = coef(cvfit_rna,s=opt_l_rna)
+meaning_coefs_rna = rownames(cfs_rna)[cfs_rna[,1]!= 0]
+meaning_vals_rna = cfs_rna[cfs_rna[,1]!=0,]
+#write.csv(meaning_vals,file='/path_to_dir_for/survival_coeffs_cvglmnet_RNAseq.csv')
+write.csv(meaning_vals_rna,file='/Users/ant-smalls/Desktop/UCD-Summer/AI_in_Precision_Medicine/Assignments_code/ml_mini_project/survival_coeffs_cvglmnet_RNAseq.csv')
+print(paste(meaning_coefs_rna,collapse=" + "))
+
+# set seed for reproducibility
+set.seed(17)
+
+# Relevant feature selection - Progeny Pathways 
+n_cores <- detectCores() - 1
+cl <- makeCluster(n_cores)
+registerDoParallel(cl)
+cvfit_path <- cv.glmnet(as.matrix(path_filt),surv_filt,family="cox",type.measure = "C",alpha = 1, parallel = TRUE)
+stopCluster(cl)
+
+# plot results and select optimal lambda 
+plot(cvfit_path)
+opt_i <- which.max(cvfit_path$cvm)
+opt_l_path <- cvfit_path$lambda[opt_i]
+
+# results for pathways selected
+cfs_path = coef(cvfit_path,s=opt_l_path)
+meaning_coefs_path = rownames(cfs_path)[cfs_path[,1]!= 0]
+meaning_vals_path = cfs_path[cfs_path[,1]!=0,]
+# write.csv(meaning_vals_path,file='/path_to_dir_for/survival_coeffs_cvglmnet_RNAseq_pathways.csv')
+write.csv(meaning_vals_path,file='/Users/ant-smalls/Desktop/UCD-Summer/AI_in_Precision_Medicine/Assignments_code/ml_mini_project/survival_coeffs_cvglmnet_RNAseq_pathways.csv')
+print(paste(meaning_coefs_path,collapse=" + "))
+
+```
+
+## Analyze the selected features (genes & pathways)
+
+(1) Genes
+
+Apply unpenalized cox regression on the selected features to observe the Hazard Ratios and p-value for statistical significance
+
+Display the a subset of the genes selected ordered by (1) statistical significance and (2) Hazard Ratio effect size for strongest survival impact
+
+Top 5 genes were chosen based on their appearance in both the statistically significant and Hazard Ratio effect size lists
+
+Display heatmap representing expression of top 5 genes across the samples
+
+
+(2) Pathways
+
+Apply unpenalized cox regression on the selected features to observe the Hazard Ratios and p-value for statistical significance
+
+Two pathways (Hypoxia and TGFb) were chosen 
+
+Stratify the pathways into expression groups and display the expression as Kaplan-Meir curves
+
+```{r}
+
+# extract top 15 genes selected
+sorted_vals <- meaning_vals_rna[order(abs(meaning_vals_rna), decreasing = TRUE)]
+top_15_vals <- head(sorted_vals, 15)
+top_15_vals_names <- names(top_15_vals)
+print(top_15_vals)
+
+# Genes
+# run unpenalized cox regression with the selected features  
+formatted_genes <- paste0("`", top_15_vals_names, "`")
+unpenalized_formula <- as.formula(paste("surv_filt ~", paste(formatted_genes, collapse = " + ")))
+fit_glmnet_unpenalized <- coxph(unpenalized_formula, data = RNA_filt)
+
+# save results and display by (1) lowest statistical significance and (2) HR effect size 
+# p-value 
+cox_summary_df <- as.data.frame(summary(fit_glmnet_unpenalized)$coefficients)
+colnames(cox_summary_df) <- c("Log_HR_Coef", "Hazard_Ratio", "SE_Coef", "Z_Score", "P_Value")
+genes_by_pval <- cox_summary_df[order(cox_summary_df$P_Value), ]
+print(head(genes_by_pval))
+
+# HR effect size
+genes_by_effect <- cox_summary_df[order(abs(cox_summary_df$Log_HR_Coef), decreasing = TRUE), ]
+print(head(genes_by_effect))
+p_forest <- ggforest(fit_glmnet_unpenalized, data = RNA_filt)
+print(p_forest)
+
+# from the results above the following top 5 genes were selected from commonality in both groups
+top_5_genes <- c("LARS", "PRDM14", "SCN2B", "LOC643387", "RETN")
+
+# display top 5 meaningful genes across the patients being analyzed with their survival status
+heat_data_5 <- t(RNA_filt[, top_5_genes])
+annotation_col <- data.frame(
+  Survival_Status = factor(clin_filt$OS_STATUS)
+)
+rownames(annotation_col) <- colnames(heat_data_5)
+ann_colors <- list(
+  Survival_Status = c("0:LIVING" = "blue", "1:DECEASED" = "red") 
+)
+
+pheatmap(
+  mat = heat_data_5,
+  scale = "row",                  
+  annotation_col = annotation_col,
+  annotation_colors = ann_colors,
+  show_colnames = FALSE,         
+  cluster_rows = TRUE,           
+  cluster_cols = TRUE,           
+  main = "Expression of Top 5 Selected Genes Across Samples"
+)
+
+# Pathways
+# Unpenalized cox regresison for pathways
+formatted_pathways <- paste0("`", meaning_coefs_path, "`")
+unpenalized_formula <- as.formula(paste("surv_filt ~", paste(formatted_pathways, collapse = " + ")))
+path_fit <- coxph(unpenalized_formula, data = path_filt)
+summary(path_fit)
+p_forest_path <- ggforest(path_fit, data = path_filt)
+print(p_forest_path)
+
+
+```
+
+## Stratify the samples into levels of expression and combine the samples
+
+(1) Genes
+
+Find the optimal threshold for statistical significance to separate the selected genes into expression groups, then create the expression groups for each of the selected genes
+
+(2) Pathways
+
+Two pathways (Hypoxia and TGFb) were chosen based on being statistically significant and Hazard Ratio effect size
+
+Stratify the pathways into expression groups and fit the Kaplan-Meir models
+
+```{r}
+
+# Genes 
+# function to find the optimal threshold for the genes to stratify them into high and low expression groups
+find_optimal_cutpoint <- function(feature_data, surv_target) {
+  uni_vals <- sort(unique(feature_data))
+  results <- rep(1, length(uni_vals)) # default p-value to 1
+  
+  # loop through unique values skipping first element
+  for (i in 2:(length(uni_vals) - 1)) {
+    group_split <- ifelse(feature_data > uni_vals[i], "High", "Low")
+    
+    # calculate log-rank test
+    logrank <- tryCatch(survdiff(surv_target ~ group_split), error=function(e) NULL)
+    
+    if(!is.null(logrank)){
+      # extract p-value
+      results[i] <- pchisq(logrank$chisq, length(logrank$n) - 1, lower.tail = FALSE)
+    }
+  }
+  
+  # return the minimum p-value
+  opt_thr <- uni_vals[which.min(results)]
+  return(opt_thr)
+}
+
+top_genes <- meaning_coefs_rna
+gene_expression_df <- clin_filt
+
+# for each gene find the cutpoint and create the grouping of 'High' or 'Low' expression
+for (gene in top_genes) {
+  gene_expr <- RNA_filt[[gene]]
+  opt_cut <- find_optimal_cutpoint(gene_expr, surv_filt)
+  group_col_name <- paste0(gene, "_Group")
+  gene_expression_df[[group_col_name]] <- factor(
+    ifelse(gene_expr > opt_cut, "High", "Low"), 
+    levels = c("Low", "High")
+  )
+}
+
+# Pathways
+# Top 2 pathways selected were Hypoxia and TGFb 
+# Define subgroups for expression: high, intermediate, low or high and low 
+# Hypoxia pathway
+pathway = 'Hypoxia'
+pathway_data = path_filt$Hypoxia
+uni_path = sort(unique(pathway_data))
+results_path = matrix(1,length(uni_path))
+
+# test the activity score of pathway and test for statistical significance between two groups and display results
+for (i in 2:(length(uni_path)-1)){ 
+  path_i = 1*(pathway_data>uni_path[i])
+  logrank = survdiff(surv_filt ~ path_i)
+  results_path[i] = logrank$pvalue
+}
+plot(uni_path, results_path, log = 'y')
+
+
+# select lowest p-value to create threshold for statistical significance for survival groups 
+min_p_path = which.min(results_path)
+opt_thr = uni_path[min_p_path]
+# confirm threshold found 
+pval = survdiff(surv_filt ~ pathway_data>opt_thr)$pvalue
+nplus = sum(pathway_data>opt_thr)   
+nminus = sum(pathway_data<opt_thr)   
+
+# stratify the pathway into two defined groups: high, low
+path_filt <- path_filt %>% mutate(Hypoxia_group = ifelse(Hypoxia >= opt_thr, "high", "low"))
+nhigh = sum(pathway_data > opt_thr)
+nlow = sum(pathway_data <= opt_thr)
+
+# create and display the Kaplan-Meir curve for the three stratified Hypoxia expression groups 
+KM_Hypoxia = survfit(surv_filt ~ Hypoxia_group,data = path_filt)
+
+
+# TGFb pathway
+pathway = 'TGFb'
+pathway_data = path_filt$TGFb
+uni_path = sort(unique(pathway_data))
+results_path = matrix(1,length(uni_path))
+
+# test the activity score of pathway and test for statistical significance between two groups and display results
+for (i in 2:(length(uni_path)-1)){ 
+  path_i = 1*(pathway_data>uni_path[i])
+  logrank = survdiff(surv_filt ~ path_i)
+  results_path[i] = logrank$pvalue
+}
+plot(uni_path, results_path, log = 'y')
+
+# select lowest p-value to create threshold for statistical significance for survival groups
+min_p_path = which.min(results_path)
+opt_thr = uni_path[min_p_path]
+# confirm threshold found 
+pval = survdiff(surv_filt ~ pathway_data>opt_thr)$pvalue
+nplus = sum(pathway_data>opt_thr)   
+nminus = sum(pathway_data<opt_thr)
+
+# stratify the pathway into two defined groups: high and low
+path_filt <- path_filt %>% mutate(TGFb_group = ifelse(TGFb > opt_thr, "high", "low"))
+nhigh = sum(pathway_data> opt_thr)
+nlow = sum(pathway_data <= opt_thr)
+
+# create and display the Kaplan-Meir curve for the two stratified VEGF expression groups 
+KM_TGFb = survfit(surv_filt ~ TGFb_group,data = path_filt)
+
+```
+
+## Create and display Kaplan-Meir Survival models (general clinical data)
+
+```{r}
+# Kaplan-Meier Curves 
+# general survival modeling overview
+fit_all_surv_filt <- survfit(surv_filt ~ 1, data = clin_filt)
+print(fit_all_surv_filt)
+ggsurvplot(fit_all_surv_filt, data = clin_filt, xlab = "Month", ylab = "Overall survival")
+
+```
+
+## Create and display Kaplan-Meir Survival Curves (Genes & Pathways)
+
+For the top 5 genes, display the Kaplan-Meir curves showing the difference between high and low expression groups in terms of survival
+
+For the top 2 pathways, display the Kaplan-Meir curves showing the difference between the expression groups (high/low) in terms of survival
+
+```{r}
+
+# Genes
+# LARS
+fit_LARS <- survfit(surv_filt ~ LARS_Group, data = gene_expression_df)
+p_LARS <- ggsurvplot(fit_LARS, data = gene_expression_df, pval = TRUE,
+                     xlab = "Overall survival time (Months)",
+                     title = "Kaplan-Meir: LARS Expression",
+                     palette = c("blue", "red"))
+print(p_LARS)
+
+# PRDM14
+fit_PRDM14 <- survfit(surv_filt ~ PRDM14_Group, data = gene_expression_df)
+p_PRDM14 <- ggsurvplot(fit_PRDM14, data = gene_expression_df, pval = TRUE,
+                     xlab = "Overall survival time (Months)",
+                     title = "Kaplan-Meir: PRDM14 Expression",
+                     palette = c("blue", "red"))
+print(p_PRDM14)
+
+# SCN2B
+fit_SCN2B <- survfit(surv_filt ~ SCN2B_Group, data = gene_expression_df)
+p_SCN2B <- ggsurvplot(fit_SCN2B, data = gene_expression_df, pval = TRUE,
+                     xlab = "Overall survival time (Months)",
+                     title = "Kaplan-Meir: SCN2B Expression",
+                     palette = c("blue", "red"))
+print(p_SCN2B)
+# LOC643387
+fit_LOC643387 <- survfit(surv_filt ~ LOC643387_Group, data = gene_expression_df)
+p_LOC643387 <- ggsurvplot(fit_LOC643387, data = gene_expression_df, pval = TRUE,
+                     xlab = "Overall survival time (Months)",
+                     title = "Kaplan-Meir: LOC643387 Expression",
+                     palette = c("blue", "red"))
+print(fit_LOC643387)
+print(p_LOC643387)
+# RETN
+fit_RETN <- survfit(surv_filt ~ RETN_Group, data = gene_expression_df)
+p_RETN <- ggsurvplot(fit_RETN, data = gene_expression_df, pval = TRUE,
+                     xlab = "Overall survival time (Months)",
+                     title = "Kaplan-Meir: RETN Expression",
+                     palette = c("blue", "red"))
+print(fit_RETN)
+print(p_RETN)
+
+
+# Pathways
+# Hypoxia
+p <- ggsurvplot(KM_Hypoxia, data = path_filt,pval = TRUE,xlab = 'Overall survival time, months',
+           legend.labs=c(paste("High Hypoxia activity,\n",nhigh," patients",sep=""),paste("Low Hypoxia activity,\n",nlow," patients",sep="")),
+           legend.title=""
+           )
+ggpar(p, 
+      font.main = c(13, "bold"),
+      font.x = c(16, "bold"),
+      font.y = c(16, "bold"),
+      font.caption = c(16, "bold"), 
+      font.legend = c(13, "bold"), 
+      font.tickslab = c(14, "bold"))
+
+
+# TGFb
+p <- ggsurvplot(KM_TGFb, data = path_filt,pval = TRUE,xlab = 'Overall survival time, months',
+           legend.labs=c(paste("High TGFb activity,\n",nhigh," patients",sep=""),paste("Low TGFb activity,\n",nlow,"  patients",sep="")),legend.title="", palette = c("red", "blue"))
+ggpar(p, 
+      font.main = c(13, "bold"),
+      font.x = c(16, "bold"),
+      font.y = c(16, "bold"),
+      font.caption = c(16, "bold"), 
+      font.legend = c(13, "bold"), 
+      font.tickslab = c(14, "bold"))
+
+```
+
+# Mutation Analysis
+
+## Data Loading and Preprocessing - Continued (Mutational data)
+
+Load in the new mutation data needed for analysis
+
+mutation preprocessing: impute 'NA' values with 0 and define a mutated vs wild-type state where values \> 0 = 1 for mutated status
+
+Align mutational and clinical data, and create the survival object for mutation based survival analysis including samples on with Stage I & Stage II pathological status
+
+```{r}
+# Re-assign previously extracted raw clinical data and extract clinical survival status
+df_clinical_patient <- clin_raw
+status <- tibble(df_clinical_patient$OS_STATUS) %>% separate(`df_clinical_patient$OS_STATUS`,c("Status","Explanation"))
+
+# load the mutational data
+# df_mutations <- read.delim("/path_to_data_mutations.txt")
+df_mutations <- read.delim("/Users/ant-smalls/Desktop/UCD-Summer/AI_in_Precision_Medicine/Assignments_code/ml_mini_project/lihc_tcga_pan_can_atlas_2018/data_mutations.txt")
+# impute 'NA' values with 0 and define a mutated vs wild-type state where mutated status = 1
+df_mutations_smpls <- df_mutations %>% 
+  pivot_wider(id_cols = Hugo_Symbol,names_from = Tumor_Sample_Barcode,values_from = Variant_Type,values_fn = length) %>%
+  mutate_all(funs(ifelse(is.na(.), 0, .))) %>% 
+  column_to_rownames(., var = "Hugo_Symbol")
+df_mutations_smpls[df_mutations_smpls != 0] <- 1 
+
+# create a new survival object for mutation data based on survival status and align with clinical data
+colnames(df_mutations_smpls) <- str_sub(colnames(df_mutations_smpls), end = -4)
+df_patient_mut <- df_clinical_patient[colnames(df_mutations_smpls),]
+status_mut <- tibble(df_patient_mut$OS_STATUS) %>% separate(`df_patient_mut$OS_STATUS`,c("Status","Explanation"))
+surv_obj_mut <- Surv(time = df_patient_mut$OS_MONTHS, event = as.numeric(status_mut$Status))
+
+# preprocess data to exclude NAs and 0 times; align mutational data to early stage samples 
+df_patient_mut <- df_clinical_patient[colnames(df_mutations_smpls),]
+valid_time_mut <- ((!is.na(df_patient_mut$OS_MONTHS)) & (df_patient_mut$OS_MONTHS!=0)) 
+early_stage_mut <- df_patient_mut$AJCC_PATHOLOGIC_TUMOR_STAGE %in% c("STAGE I", "STAGE II")
+
+samples_to_keep <- valid_time_mut & early_stage_mut
+
+patient_time <- df_patient_mut$OS_MONTHS[samples_to_keep]
+status_mut <- tibble(df_patient_mut$OS_STATUS) %>% separate(`df_patient_mut$OS_STATUS`,c("Status","Explanation"))
+status_mut_col <- status_mut$Status[samples_to_keep]
+df_patient_mut_b <- df_mutations_smpls[samples_to_keep]
+df_patient_mut <- df_patient_mut[samples_to_keep,]
+
+# creating survival object without NAs and 0 times
+surv_obj_mut <- Surv(time = patient_time, event = as.numeric(status_mut_col))
+
+```
+
+## Supervised feature selection with Regularized Cox Proportional Hazard Regression Model
+
+Cox proportional hazard regression including regularization penalties (L1 & L2) to select genes that are highly coordinated from mutational data
+
+(1) Search for optimal alpha using glmnet to find the balance between L1 & L2 penalties determining features selected
+
+(2) Search for optimal lambda with the selected alpha to determine penalty severity applied
+
+-   both searches apply evaluation (maximized alpha & lambda) based on the Concordance Index score - how well model's risk predictions match observed survival times where 1.0 = perfect match, 0.5 random fit, 0.0 exact opposite fit
+
+```{r}
+
+# set seed for reproducibility
+set.seed(17)
+
+# parallel selection optimal alpha to control L1 & L2 regularization penalties 
+# cl is number of cores to be used to run the parallel search and lena is the length of alphas to search for 
+# fit the glmnet model to search for optimal alpha 
+cl <- makeCluster(detectCores() - 1)
+cvfit_mut_a <- cva.glmnet(data.matrix(t(df_patient_mut_b)),surv_obj_mut, alpha=seq(0, 1,len=lena), nfolds=10, family="cox",type.measure = "C", outerParallel = cl)
+stopCluster(cl)
+
+# plotting results of alpha scan
+cvfit_mut_a$cvms <- NULL
+cvfit_mut_a$cvss <- NULL
+for (i in 1:lena) {
+  cvfit_mut_a$cvms <- c(cvfit_mut_a$cvms, max(cvfit_mut_a$modlist[[i]]$cvm))
+  cvfit_mut_a$cvss <- c(cvfit_mut_a$cvss, max(cvfit_mut_a$modlist[[i]]$cvs))
+}
+plot(seq(0, 1, len = lena),cvfit_mut_a$cvms,type = 'b',xlab='alpha',ylab='C-index',ylim=c(0.4,0.8))
+arrows(x0=seq(0, 1, len = lena), y0=cvfit_mut_a$cvms-cvfit_mut_a$cvss, x1=seq(0, 1, len = lena), y1=cvfit_mut_a$cvms+cvfit_mut_a$cvss, code=3, angle=90, length=0.1)
+
+# choosing optimal alpha
+# results from the optimal alpha selection showed a concordance index maximized with around 900 genes around 0.61.
+# lines below to use glmnet selected optimal alpha 
+opt_i <- which.max(cvfit_mut_a$cvms)
+opt_mut_a <- cvfit_mut_a$alpha[opt_i] 
+#opt_mut_a <- 0.7
+
+# set seed for reproducibility
+set.seed(17)
+
+# CV glmnet with optimal alpha
+n_cores <- detectCores() - 1
+cl <- makeCluster(n_cores)
+registerDoParallel(cl)
+cvfit_mut <- cv.glmnet(data.matrix(t(df_patient_mut_b)),surv_obj_mut, alpha = opt_mut_a, family="cox",type.measure = "C", parallel = TRUE)
+stopCluster(cl)
+
+# parallel selection optimal lambda
+plot(cvfit_mut)
+
+# selecting optimal lambda 
+opt_i <- which.max(cvfit_mut$cvm)
+opt_mut_l <- cvfit_rna$lambda[opt_i]
+
+# analyzing results
+cfs_mut = coef(cvfit_mut,s=opt_mut_l)
+meaning_coefs_mut = rownames(cfs_mut)[cfs_mut[,1]!= 0]
+meaning_vals_mut = cfs_mut[cfs_mut[,1]!=0,]
+write.csv(meaning_vals_mut,file='survival_mut_glmnet.csv')
+print(paste(meaning_coefs_mut,collapse=" + "))
+
+```
+
+## Analyze and visualize the selected genes
+
+Apply unpenalized cox regression on the selected features to observe the Hazard Ratios and p-value for statistical significance
+
+Display the a subset of the genes selected ordered by (1) statistical significance and (2) Hazard Ratio effect size for strongest survival impact
+
+The majority of selected genes were found to have limited expression across the samples suggesting that they are not suited to be predictors of survival. Four genes (DOCK2, DNAH8, MUC17, and ARID1A) were found in at least 5% of patients. Literature focuses on mutations in TP53 and CTNNB1 as common mutations found in Liver Hepatocellular Carcinoma, however, the lack of statistical significance (CTNNB1) along with dependency on other survival factors does not make these genes independent predictors of survival
+
+Visualizations:
+
+Mutational summary overview including the most common alteration (missense) and Top mutated genes (TP53, CTNNB1, and TTN)
+
+Mutation distribution across top 10 expressed genes
+
+TP53 and CTNNB1 specific mutational location distribution
+
+Mutual exclusivity and co-occurrence of mutated genes
+
+TTN mutated vs wild-type survival status
+
+TP53 & TTN co-occurrence survival status
+
+```{r}
+# select the mutated genes with at least 5% occurrence in the samples 
+mut_frequencies <- rowSums(df_patient_mut_b[names(meaning_vals_mut), ] == 1, na.rm = TRUE) / ncol(df_patient_mut_b)
+threshold <- 0.05
+stable_genes <- names(meaning_vals_mut[mut_frequencies >= threshold])
+print(stable_genes)
+# run unpenalized cox regression with the selected features  
+formatted_genes_mut <- paste0("`", stable_genes, "`")
+unpenalized_formula_mut <- as.formula(paste("surv_obj_mut ~", paste(formatted_genes_mut, collapse = " + ")))
+fit_glmnet_unpenalized_mut <- coxph(unpenalized_formula_mut, data = as.data.frame(t(df_patient_mut_b)))
+
+# save results and display by (1) lowest statistical significance and (2) HR effect size 
+# p-value 
+cox_summary_df_mut <- as.data.frame(summary(fit_glmnet_unpenalized_mut)$coefficients)
+colnames(cox_summary_df_mut) <- c("Log_HR_Coef", "Hazard_Ratio", "SE_Coef", "Z_Score", "P_Value")
+genes_by_pval_mut <- cox_summary_df_mut[order(cox_summary_df_mut$P_Value), ]
+print(head(genes_by_pval_mut))
+
+# HR effect size
+genes_by_effect_mut <- cox_summary_df_mut[order(abs(cox_summary_df_mut$Log_HR_Coef), decreasing = TRUE), ]
+print(head(genes_by_effect_mut))
+
+# Display HR plot for selected genes
+p_forest <- ggforest(fit_glmnet_unpenalized_mut, data = as.data.frame(t(df_patient_mut_b)))
+print(p_forest)
+
+# original set of meaningful genes found had extremely low sample sizes occurring in less than 5% of samples
+# 3 genes were found to be mutated in at least 5% of patients
+# for instance for the specific mutation DOCK2 
+fit_mut <- survfit(surv_obj_mut ~ DOCK2, data = as.data.frame(t(df_patient_mut_b)))
+ggsurvplot(fit_mut, data = as.data.frame(t(df_patient_mut_b)), pval = TRUE)
+
+# For DNAH8 
+fit_mut <- survfit(surv_obj_mut ~ DNAH8, data = as.data.frame(t(df_patient_mut_b)))
+ggsurvplot(fit_mut, data = as.data.frame(t(df_patient_mut_b)), pval = TRUE)
+
+# For ARID1A
+fit_mut <- survfit(surv_obj_mut ~ ARID1A, data = as.data.frame(t(df_patient_mut_b)))
+ggsurvplot(fit_mut, data = as.data.frame(t(df_patient_mut_b)), pval = TRUE)
+
+# For MUC17
+fit_mut <- survfit(surv_obj_mut ~ MUC17, data = as.data.frame(t(df_patient_mut_b)))
+ggsurvplot(fit_mut, data = as.data.frame(t(df_patient_mut_b)), pval = TRUE)
+
+
+# literature described most common mutated genes including TP53 and CTNNB1 - but these dont show to be independent predictors of survival 
+#TP53
+fit_mut <- survfit(surv_obj_mut ~ TP53, data = as.data.frame(t(df_patient_mut_b)))
+ggsurvplot(fit_mut, data = as.data.frame(t(df_patient_mut_b)), pval = TRUE)
+#CTNNB1
+fit_mut <- survfit(surv_obj_mut ~ CTNNB1, data = as.data.frame(t(df_patient_mut_b)))
+ggsurvplot(fit_mut, data = as.data.frame(t(df_patient_mut_b)), pval = TRUE)
+
+# mutational analysis overview 
+df_patient_mut$Tumor_Sample_Barcode <- row.names(df_patient_mut)
+df_patient_mut$Status <- status_mut_col
+
+maf_object <- read.maf(maf = df_mutations,clinicalData = df_patient_mut,isTCGA = TRUE)
+plotmafSummary(maf = maf_object, rmOutlier = TRUE, addStat = 'median', dashboard = TRUE)
+
+# plotting mutations in top 10 mutated genes
+oncoplot(maf = maf_object, top = 10)
+
+# plot positions of common mutations from the samples and backed by literature 
+lollipopPlot(
+  maf = maf_object,
+  gene = 'TP53',
+  showMutationRate = TRUE
+)
+
+lollipopPlot(
+  maf = maf_object,
+  gene = 'CTNNB1',
+  showMutationRate = TRUE
+)
+
+# exclusive/co-occurrence event analysis on top 10 mutated genes 
+somaticInteractions(maf = maf_object, top = 10, leftMar = 8, topMar = 6, pvalue = c(0.05, 0.1))
+
+dev.off()
+
+# survival analysis based on grouping of TTN mutation status
+mafSurvival(maf = maf_object, genes = 'TTN', time = 'OS_MONTHS', Status = 'Status', isTCGA = TRUE)
+
+# survival analysis based on grouping of DOCK2 mutation status
+mafSurvival(maf = maf_object, genes = 'DOCK2', time = 'OS_MONTHS', Status = 'Status', isTCGA = TRUE)
+
+# survival analysis based on grouping of DNAH8 mutation status
+mafSurvival(maf = maf_object, genes = 'DNAH8', time = 'OS_MONTHS', Status = 'Status', isTCGA = TRUE)
+
+# survival analysis based on grouping of ARID1A mutation status
+mafSurvival(maf = maf_object, genes = 'ARID1A', time = 'OS_MONTHS', Status = 'Status', isTCGA = TRUE)
+
+# survival analysis based on grouping of MUC17 mutation status
+mafSurvival(maf = maf_object, genes = 'MUC17', time = 'OS_MONTHS', Status = 'Status', isTCGA = TRUE)
+
+
+# Using top 20 mutated genes to identify a set of genes (of size 2) to predict poor prognostic groups
+prog_geneset = survGroup(maf = maf_object, top = 20, geneSetSize = 2, time = "OS_MONTHS", Status = "Status")
+print(prog_geneset)
+
+dev.off()
+# examples of the top genesets include: 
+# TP53 - TTN (31), TP53 - PCLO (16), CTNNB1 - PCLO (15), TTN - PCLO (13), 
+mafSurvGroup(maf = maf_object, geneSet = c("TP53", "TTN"), time = "OS_MONTHS", Status = "Status")
+
+```
